@@ -6,6 +6,10 @@ on:
     - cron: "0 0 1 * *"
   workflow_dispatch:
 
+concurrency:
+  group: pre-commit-autoupdate
+  cancel-in-progress: false
+
 permissions:
   contents: write
   pull-requests: write
@@ -14,6 +18,7 @@ jobs:
   auto-update:
     name: Auto-update Pre-commit Hooks
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -27,13 +32,21 @@ jobs:
         run: |
           python -m pip install --upgrade pip pre-commit
           pre-commit autoupdate
+          pre-commit validate-config .pre-commit-config.yaml
 
       - name: Create Pull Request
         uses: peter-evans/create-pull-request@v8
         with:
+          # NOTE: PRs opened with GITHUB_TOKEN do not automatically trigger
+          # `on: pull_request` CI workflows (GitHub recursion guard / action_required).
+          # No extra PAT secret is required: a maintainer can close & reopen the PR
+          # or apply the hook bump in a maintainer-authored PR so CI runs before merging.
           token: ${{ secrets.GITHUB_TOKEN }}
           commit-message: "chore(deps): autoupdate pre-commit hooks"
           title: "chore(deps): autoupdate pre-commit hooks"
-          body: "Automated monthly update of `.pre-commit-config.yaml` hooks."
+          body: |
+            Automated monthly update of `.pre-commit-config.yaml` hooks.
+
+            > **Note**: PRs opened with `GITHUB_TOKEN` do not trigger `on: pull_request` CI runs automatically (or may show `action_required`). Close & reopen this PR, or supersede it from a maintainer branch, to run CI before squash-merging.
           branch: "chore/pre-commit-autoupdate"
           delete-branch: true

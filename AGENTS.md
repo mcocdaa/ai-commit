@@ -125,7 +125,6 @@ Bump `__version__` in `prepare_commit_msg_hooks/__init__.py` (single source of t
 ### Run Pytest Suite
 
 ```bash
-cd test_git
 python -m pytest tests/ -v
 ```
 
