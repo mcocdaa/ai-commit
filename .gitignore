@@ -9,6 +9,7 @@ build
 htmlcov/
 .pytest_cache/
 .ruff_cache/
+.mypy_cache/
 .venv/
 venv/
 env/
