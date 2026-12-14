@@ -19,7 +19,7 @@
 
 ## ✨ 核心特性
 
-- **零第三方依赖** — 仅使用 Python 3.9+ 标准库（`json`、`urllib`、`subprocess`、`fnmatch`），无需安装任何额外 `pip` 依赖包。
+- **零第三方依赖** — 仅使用 Python 3.9+ 标准库（`json`、`urllib`、`subprocess`、`re`），无需安装任何额外 `pip` 依赖包。
 - **无缝融入 Git 工作流** — 基于 `prepare-commit-msg` 钩子：直接运行 `git commit` 自动生成完整 [Conventional Commits](https://www.conventionalcommits.org/) 提交信息；使用 `git commit -m "摘要"` 时自动在摘要后追加结构化变更详情。
 - **智能 Diff 压缩与 `.opencommitignore` 过滤** — 自动剔除各类 Lockfile、压缩产物及 `.opencommitignore` 匹配文件，并对超大 Diff 智能截断以控制 Token 消耗。
 - **通用 OpenAI 兼容接口支持** — 开箱即用支持 DeepSeek、OpenAI、Ollama、vLLM 等任意兼容 `/v1/chat/completions` 的服务。
@@ -52,13 +52,23 @@ export AI_COMMIT_API_KEY="sk-..."
 git add -A && git commit
 ```
 
+若使用本地 OpenAI 兼容服务（Ollama、vLLM 等），无需设置 `AI_COMMIT_API_KEY`，直接将 `AI_COMMIT_API_BASE_URL` 指向本地地址（如 `http://localhost:11434/v1`）即可。
+
+### 3. 独立命令行模式
+
+```bash
+ai-commit-gen --stdout    # 仅将生成的提交信息输出到 stdout，不修改 COMMIT_EDITMSG
+ai-commit-gen --dry-run   # 以 JSON 输出过滤后的 Diff 与请求载荷预览，不发起网络调用
+ai-commit-gen --version   # 显示版本号并退出
+```
+
 ## ⚙️ 配置说明
 
 支持通过环境变量、项目根目录 `.ai-commit.json` 或全局 `~/.ai-commit.json` 配置（优先级：`环境变量` > `./.ai-commit.json` > `~/.ai-commit.json`）：
 
 | 环境变量 | `.ai-commit.json` 键名 | 默认值 | 说明 |
 | :--- | :--- | :--- | :--- |
-| `AI_COMMIT_API_KEY` | `api_key` | `""` | OpenAI 兼容接口的 API Key |
+| `AI_COMMIT_API_KEY` | `api_key` | `""` | 云端 OpenAI 兼容接口的 API Key（本地/局域网 Ollama、vLLM 可留空） |
 | `AI_COMMIT_API_BASE_URL` | `api_base_url` | `https://api.deepseek.com` | Chat Completions 接口基础地址 |
 | `AI_COMMIT_MODEL` | `model` | `deepseek-v4-flash` | 用于生成提交信息的模型名称 |
 | `AI_COMMIT_LANGUAGE` | `language` | `en` | 输出语言（`en`、`zh`、`zh-TW`、`ja`、`ko`） |
@@ -66,6 +76,7 @@ git add -A && git commit
 | `AI_COMMIT_MAX_OUTPUT_TOKENS` | `max_output_tokens` | `2048` | 模型输出的最大 Token 数 |
 | `AI_COMMIT_IGNORE_FILE` | `ignore_file` | `.opencommitignore` | 排除 Diff 分析的忽略规则文件名 |
 | `AI_COMMIT_THINKING` | `thinking` | `false` | 是否开启 DeepSeek 模型的思考/推理模式 |
+| `AI_COMMIT_EXTRA_BODY` | `extra_body` | `{}` | 合并进 Chat Completions 请求体的额外 JSON 字段 |
 | `AI_COMMIT_DEBUG` | `debug` | `false` | 是否向 `stderr` 输出调试日志 |
 
 <details>
