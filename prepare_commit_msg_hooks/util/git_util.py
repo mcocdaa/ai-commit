@@ -12,25 +12,6 @@ import subprocess
 SCISSORS_LINE = "# ------------------------ >8 ------------------------"
 
 
-class GitError(RuntimeError):
-    pass
-
-
-def cmd_output(*cmd: str, retcode: int | None = 0) -> str:
-    proc = subprocess.run(
-        cmd,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-    )
-    if retcode is not None and proc.returncode != retcode:
-        raise GitError(
-            f"Command '{' '.join(cmd)}' returned {proc.returncode}: {proc.stderr.strip()}"
-        )
-    return proc.stdout
-
-
 def git_root() -> str:
     try:
         return subprocess.check_output(
@@ -47,7 +28,7 @@ def git_root() -> str:
 def get_staged_diff() -> str:
     try:
         return subprocess.check_output(
-            ["git", "diff", "--cached", "--diff-filter=ACMR", "--unified=3"],
+            ["git", "diff", "--cached", "--diff-filter=ACDMR", "--unified=3"],
             stderr=subprocess.DEVNULL,
             text=True,
             encoding="utf-8",
@@ -81,10 +62,6 @@ def get_branch_name() -> str:
         ).strip()
     except (subprocess.CalledProcessError, FileNotFoundError):
         return "unknown"
-
-
-def added_files() -> set[str]:
-    return set(cmd_output("git", "diff", "--staged", "--name-only", "--diff-filter=A").splitlines())
 
 
 def find_commit_msg_file() -> str:

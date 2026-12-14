@@ -100,7 +100,7 @@ def _strip_unescaped_trailing_spaces(pattern: str) -> str:
         if backslashes % 2 == 1:
             break
         end -= 1
-    return pattern[:end].lstrip()
+    return pattern[:end]
 
 
 def _pattern_to_regex(pattern: str) -> tuple[str, bool, bool] | None:
@@ -125,9 +125,15 @@ def _pattern_to_regex(pattern: str) -> tuple[str, bool, bool] | None:
     if is_dir_only:
         pattern = pattern[:-1]
 
+    if not pattern:
+        return None
+
     is_rooted = pattern.startswith("/")
     if is_rooted:
         pattern = pattern[1:]
+
+    if not pattern:
+        return None
 
     has_slash = "/" in pattern
 
@@ -157,7 +163,7 @@ def _pattern_to_regex(pattern: str) -> tuple[str, bool, bool] | None:
             regex_parts.append(_glob_segment_to_regex(seg))
 
     if is_dir_only:
-        regex_parts.append("(?:/.*)?$")
+        regex_parts.append("/.*$")
     else:
         regex_parts.append("$")
 
@@ -177,7 +183,10 @@ class GitIgnoreSpec:
             if result is None:
                 continue
             regex_str, is_negated, _ = result
-            compiled = re.compile(regex_str)
+            try:
+                compiled = re.compile(regex_str)
+            except re.error:
+                continue
             self._rules.append((compiled, is_negated))
 
     def is_ignored(self, filepath: str) -> bool:
