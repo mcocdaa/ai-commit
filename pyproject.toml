@@ -39,13 +39,6 @@ dev = [
     "mypy>=1.10.0",
 ]
 
-[dependency-groups]
-dev = [
-    "pytest>=8.0",
-    "ruff>=0.9",
-    "mypy>=1.10",
-]
-
 [tool.setuptools.dynamic]
 version = {attr = "prepare_commit_msg_hooks.__version__"}
 

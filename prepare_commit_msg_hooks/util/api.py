@@ -1,17 +1,19 @@
 """
 AI API calling module for ai-commit-gen.
 
-Uses urllib (stdlib) to call OpenAI-compatible chat completions API.
+Uses urllib (stdlib) to call OpenAI-compatible chat completions APIs.
 """
 
 from __future__ import annotations
 
+import ipaddress
 import json
-import re
 import urllib.error
+import urllib.parse
 import urllib.request
+from typing import Any
 
-from . import config, git_util
+from . import config, providers
 
 
 def _get_lang_instruction() -> str:
@@ -19,27 +21,46 @@ def _get_lang_instruction() -> str:
     return config.LANG_INSTRUCTIONS.get(lang, f"Write the commit message in {lang}.")
 
 
-def _clean_commit_message(raw_text: str) -> str:
-    cleaned = re.sub(r"<think>.*?</think>", "", raw_text, flags=re.DOTALL | re.IGNORECASE)
-    if "</think>" in cleaned.lower():
-        cleaned = re.split(r"</think>", cleaned, flags=re.IGNORECASE)[-1]
-    cleaned = cleaned.strip()
-    cleaned = re.sub(r"^```\w*\n?", "", cleaned)
-    cleaned = re.sub(r"\n?```$", "", cleaned)
-    return cleaned.strip()
+def is_local_api_url(api_base_url: str) -> bool:
+    """Return True when the configured API endpoint targets a local or LAN host."""
+    try:
+        hostname = (urllib.parse.urlparse(api_base_url).hostname or "").strip().lower()
+    except ValueError:
+        return False
+    if not hostname:
+        return False
+    if (
+        hostname in ("localhost", "host.docker.internal")
+        or hostname.endswith(".local")
+        or hostname.endswith(".localhost")
+    ):
+        return True
+    try:
+        ip = ipaddress.ip_address(hostname)
+    except ValueError:
+        return False
+    return ip.is_loopback or ip.is_private or ip.is_link_local or ip.is_unspecified
 
 
-def call_ai_api(diff_content: str, file_summary: str) -> str:
-    api_key = str(config.cfg_get("api_key") or "")
+def build_chat_payload(
+    diff_content: str,
+    file_summary: str,
+    *,
+    branch_name: str = "",
+    provider: providers.OpenAICompatibleProvider | None = None,
+) -> tuple[str, dict[str, Any], providers.OpenAICompatibleProvider]:
+    """Construct the endpoint URL, request JSON payload, and resolved provider adapter."""
     api_base_url = str(config.cfg_get("api_base_url") or "")
     model = str(config.cfg_get("model") or "")
     max_output_tokens = config.cfg_get("max_output_tokens")
     thinking = bool(config.cfg_get("thinking"))
+    raw_extra = config.cfg_get("extra_body")
+    extra_body: dict[str, Any] | None = raw_extra if isinstance(raw_extra, dict) else None
 
-    branch_name = git_util.get_branch_name()
     lang_instruction = _get_lang_instruction()
-
-    user_prompt_parts = [f"Branch: {branch_name}"]
+    user_prompt_parts: list[str] = []
+    if branch_name:
+        user_prompt_parts.append(f"Branch: {branch_name}")
     if file_summary:
         user_prompt_parts.append(f"\nChanged files:\n{file_summary}")
     user_prompt_parts.append(f"\nDiff:\n{diff_content}")
@@ -50,7 +71,7 @@ def call_ai_api(diff_content: str, file_summary: str) -> str:
     )
     user_prompt = "\n".join(user_prompt_parts)
 
-    payload: dict[str, object] = {
+    payload: dict[str, Any] = {
         "model": model,
         "messages": [
             {"role": "system", "content": config.SYSTEM_PROMPT},
@@ -59,29 +80,51 @@ def call_ai_api(diff_content: str, file_summary: str) -> str:
         "max_tokens": max_output_tokens,
         "temperature": 0.3,
     }
-    is_deepseek_api = "api.deepseek.com" in api_base_url.lower()
-    is_deepseek_model = "deepseek" in model.lower()
-    if is_deepseek_api:
-        payload["thinking"] = {"type": "enabled" if thinking else "disabled"}
-    elif thinking and is_deepseek_model:
-        payload["thinking"] = {"type": "enabled"}
+    adapter = provider or providers.resolve_provider(api_base_url, model)
+    adapter.enrich_payload(
+        payload,
+        api_base_url=api_base_url,
+        model=model,
+        thinking=thinking,
+        extra_body=extra_body,
+    )
+    endpoint = f"{api_base_url.rstrip('/')}/chat/completions"
+    return endpoint, payload, adapter
 
+
+def call_ai_api(
+    diff_content: str,
+    file_summary: str,
+    *,
+    branch_name: str = "",
+    provider: providers.OpenAICompatibleProvider | None = None,
+) -> str:
+    api_key = str(config.cfg_get("api_key") or "")
+    endpoint, payload, adapter = build_chat_payload(
+        diff_content,
+        file_summary,
+        branch_name=branch_name,
+        provider=provider,
+    )
     request_body = json.dumps(payload)
 
     config._debug(f"API request body length: {len(request_body)}")
     config._debug(f"\n=== SYSTEM PROMPT ===\n{config.SYSTEM_PROMPT}\n=== END SYSTEM PROMPT ===")
+    user_prompt = payload["messages"][1]["content"]
     config._debug(f"\n=== USER PROMPT ===\n{user_prompt}\n=== END USER PROMPT ===")
-    endpoint = f"{api_base_url.rstrip('/')}/chat/completions"
     config._debug(f"API endpoint: {endpoint}")
+
+    headers: dict[str, str] = {
+        "Content-Type": "application/json",
+        "User-Agent": f"ai-commit/{config.__version__}",
+    }
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
 
     req = urllib.request.Request(
         endpoint,
         data=request_body.encode("utf-8"),
-        headers={
-            "Content-Type": "application/json",
-            "Authorization": f"Bearer {api_key}",
-            "User-Agent": "ai-commit/1.0",
-        },
+        headers=headers,
         method="POST",
     )
 
@@ -107,13 +150,7 @@ def call_ai_api(diff_content: str, file_summary: str) -> str:
 
     data = json.loads(body)
     message = (data.get("choices") or [{}])[0].get("message") or {}
-    raw_content = message.get("content")
-    commit_msg = _clean_commit_message(raw_content) if isinstance(raw_content, str) else ""
-
-    if not commit_msg:
-        raw_reasoning = message.get("reasoning_content")
-        if isinstance(raw_reasoning, str):
-            commit_msg = _clean_commit_message(raw_reasoning)
+    commit_msg = adapter.extract_message(message)
 
     if not commit_msg:
         config._error("Empty response from AI API")

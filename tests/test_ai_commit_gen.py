@@ -5,9 +5,13 @@ from __future__ import annotations
 import io
 import json
 import os
+import subprocess
 import sys
 import tempfile
+from pathlib import Path
 from unittest.mock import MagicMock, patch
+
+import pytest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
@@ -59,6 +63,22 @@ class TestGitIgnore:
     def test_directory_pattern(self):
         spec = gitignore.compile_patterns(["dist/"])
         assert spec.is_ignored("dist/bundle.js") is True
+        assert spec.is_ignored("sub/dist/bundle.js") is True
+        assert spec.is_ignored("dist") is False
+        assert spec.is_ignored("sub/dist") is False
+
+    def test_leading_whitespace_and_escaped_markers(self):
+        spec = gitignore.compile_patterns([" leading.txt", r"\#secret.txt", r"\!keep.txt"])
+        assert spec.is_ignored(" leading.txt") is True
+        assert spec.is_ignored("leading.txt") is False
+        assert spec.is_ignored("#secret.txt") is True
+        assert spec.is_ignored("secret.txt") is False
+        assert spec.is_ignored("!keep.txt") is True
+
+    def test_invalid_regex_pattern_skipped_safely(self):
+        spec = gitignore.compile_patterns(["[z-a].txt", "!/", "*.log"])
+        assert spec.is_ignored("app.log") is True
+        assert spec.is_ignored("main.py") is False
 
     def test_negation(self):
         spec = gitignore.compile_patterns(["*.log", "!important.log"])
@@ -178,6 +198,18 @@ class TestFilterDiffByIgnore:
         assert "my notes.md" not in result
         assert "344" not in result
         assert "keep file.py" in result
+
+    def test_unquoted_path_containing_b_slash_segment(self):
+        diff = (
+            "diff --git a/dir b/file.py b/dir b/file.py\n"
+            "--- a/dir b/file.py\n"
+            "+++ b/dir b/file.py\n"
+            "@@ -1 +1 @@\n-old\n+new"
+        )
+        spec = gitignore.compile_patterns(["dir b/*.py"])
+        assert diff_processor.filter_diff_by_ignore(diff, spec) == ""
+        spec_other = gitignore.compile_patterns(["*.md"])
+        assert diff_processor.filter_diff_by_ignore(diff, spec_other) == diff
 
 
 class TestBuildFileSummary:
@@ -329,10 +361,81 @@ class TestApiThinkStrippingAndHeaders:
         assert msg == "fix(parser): handle quoted paths"
         assert "<think>" not in msg
         req = captured_req["req"]
-        assert req.get_header("User-agent") == "ai-commit/1.0"
+        assert req.get_header("User-agent") == f"ai-commit/{config.__version__}"
         sent_payload = json.loads(req.data.decode("utf-8"))
         # Non-deepseek.com endpoint with thinking=False must not receive proprietary "thinking" field
         assert "thinking" not in sent_payload
+
+    def test_extra_body_and_provider_decoupling(self, monkeypatch):
+        monkeypatch.setitem(config._cfg, "api_key", "test-key")
+        monkeypatch.setitem(config._cfg, "api_base_url", "https://api.openai.com/v1")
+        monkeypatch.setitem(config._cfg, "model", "gpt-4o-mini")
+        monkeypatch.setitem(config._cfg, "max_output_tokens", 256)
+        monkeypatch.setitem(config._cfg, "thinking", True)
+        monkeypatch.setitem(config._cfg, "extra_body", {"seed": 42})
+
+        endpoint, payload, _ = api.build_chat_payload(
+            "diff --git a/a.py b/a.py\n+pass",
+            "  (+1/-0) a.py",
+            branch_name="feat/test",
+        )
+        assert endpoint == "https://api.openai.com/v1/chat/completions"
+        assert payload["seed"] == 42
+        assert "thinking" not in payload
+        assert "Branch: feat/test" in payload["messages"][1]["content"]
+        api_source = Path(api.__file__).read_text(encoding="utf-8")
+        assert "deepseek" not in api_source.lower()
+        assert "git_util" not in api_source
+
+    def test_empty_api_key_allowed_for_local_llm(self, monkeypatch):
+        monkeypatch.setitem(config._cfg, "api_key", "")
+        monkeypatch.setitem(config._cfg, "api_base_url", "http://localhost:11434/v1")
+        monkeypatch.setitem(config._cfg, "model", "qwen2.5-coder:7b")
+        monkeypatch.setitem(config._cfg, "max_output_tokens", 256)
+        monkeypatch.setitem(config._cfg, "thinking", False)
+
+        fake_resp_body = json.dumps(
+            {"choices": [{"message": {"content": "feat: support keyless local server"}}]}
+        ).encode("utf-8")
+        captured: dict[str, object] = {}
+
+        def fake_urlopen(req, timeout=30):
+            captured["req"] = req
+            mock_resp = MagicMock()
+            mock_resp.read.return_value = fake_resp_body
+            mock_resp.status = 200
+            mock_resp.__enter__.return_value = mock_resp
+            mock_resp.__exit__.return_value = False
+            return mock_resp
+
+        with (
+            patch("prepare_commit_msg_hooks.util.config.load_config"),
+            patch(
+                "prepare_commit_msg_hooks.util.git_util.get_staged_diff",
+                return_value="diff --git a/a.py b/a.py\n+x = 1",
+            ),
+            patch(
+                "prepare_commit_msg_hooks.util.git_util.get_staged_file_stats",
+                return_value="1\t0\ta.py",
+            ),
+            patch("prepare_commit_msg_hooks.util.git_util.get_branch_name", return_value="main"),
+            patch("prepare_commit_msg_hooks.util.config.read_ignore_patterns", return_value=[]),
+            patch("urllib.request.urlopen", side_effect=fake_urlopen),
+        ):
+            msg = ai_commit_gen.generate_commit_message(load_cfg=False)
+
+        assert msg == "feat: support keyless local server"
+        req = captured["req"]
+        assert req.get_header("Authorization") is None
+
+    def test_empty_api_key_blocked_for_remote_cloud_endpoint(self, monkeypatch):
+        monkeypatch.setitem(config._cfg, "api_key", "")
+        monkeypatch.setitem(config._cfg, "api_base_url", "https://api.deepseek.com")
+        stderr_buf = io.StringIO()
+        with patch("sys.stderr", stderr_buf):
+            msg = ai_commit_gen.generate_commit_message(load_cfg=False)
+        assert msg is None
+        assert "API key not configured" in stderr_buf.getvalue()
 
     def test_falls_back_to_reasoning_content(self, monkeypatch):
         monkeypatch.setitem(config._cfg, "api_key", "test-key")
@@ -371,7 +474,10 @@ class TestConfigAndIgnoreLoading:
         self, tmp_path, monkeypatch
     ):
         ignore_file = tmp_path / ".opencommitignore"
-        ignore_file.write_text("# comment\nspace_file\\ \ncustom.lock  \n", encoding="utf-8")
+        ignore_file.write_text(
+            "# comment\nspace_file\\ \ncustom.lock  \n leading.txt\n\\#hash.txt\n",
+            encoding="utf-8",
+        )
         monkeypatch.setitem(config._cfg, "ignore_file", ".opencommitignore")
         with patch("prepare_commit_msg_hooks.util.config._git_root", return_value=str(tmp_path)):
             patterns = config.read_ignore_patterns()
@@ -379,11 +485,16 @@ class TestConfigAndIgnoreLoading:
         assert "uv.lock" in patterns
         assert "package-lock.json" in patterns
         assert "space_file\\ " in patterns
+        assert " leading.txt" in patterns
+        assert "\\#hash.txt" in patterns
         spec = gitignore.compile_patterns(patterns)
         assert spec.is_ignored("uv.lock") is True
         assert spec.is_ignored("space_file ") is True
         assert spec.is_ignored("space_file") is False
         assert spec.is_ignored("custom.lock") is True
+        assert spec.is_ignored(" leading.txt") is True
+        assert spec.is_ignored("leading.txt") is False
+        assert spec.is_ignored("#hash.txt") is True
 
     def test_load_config_handles_non_dict_json_and_early_debug(self, tmp_path, monkeypatch):
         bad_cfg = tmp_path / ".ai-commit.json"
@@ -399,3 +510,76 @@ class TestConfigAndIgnoreLoading:
 
         assert config.cfg_get("debug") is True
         assert "root JSON value must be an object" in stderr_buf.getvalue()
+
+
+class TestDeletedFilesAndCliFlags:
+    def test_deleted_files_included_in_staged_diff(self, tmp_path, monkeypatch):
+        subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
+        subprocess.run(
+            ["git", "config", "user.email", "test@example.com"], cwd=tmp_path, check=True
+        )
+        subprocess.run(["git", "config", "user.name", "Test User"], cwd=tmp_path, check=True)
+        obsolete = tmp_path / "obsolete.py"
+        obsolete.write_text("def legacy():\n    return 1\n", encoding="utf-8")
+        subprocess.run(["git", "add", "obsolete.py"], cwd=tmp_path, check=True)
+        subprocess.run(["git", "commit", "-q", "-m", "chore: initial"], cwd=tmp_path, check=True)
+        subprocess.run(["git", "rm", "-q", "obsolete.py"], cwd=tmp_path, check=True)
+
+        monkeypatch.chdir(tmp_path)
+        diff = git_util.get_staged_diff()
+        assert "obsolete.py" in diff
+        assert "deleted file mode" in diff
+        assert "-def legacy():" in diff
+
+    def test_stdout_flag_prints_message_without_touching_commit_file(self, capsys):
+        with (
+            patch("prepare_commit_msg_hooks.util.config.load_config") as mock_load,
+            patch(
+                "prepare_commit_msg_hooks.ai_commit_gen.generate_commit_message",
+                return_value="fix: include deleted files in diff",
+            ) as mock_gen,
+        ):
+            rc = ai_commit_gen.main(["--stdout"])
+        assert rc == 0
+        mock_load.assert_called_once()
+        mock_gen.assert_called_once_with(load_cfg=False)
+        assert capsys.readouterr().out.strip() == "fix: include deleted files in diff"
+
+    def test_dry_run_outputs_json_payload_without_api_call(self, capsys, monkeypatch):
+        monkeypatch.setitem(config._cfg, "api_key", "")
+        monkeypatch.setitem(config._cfg, "api_base_url", "https://api.openai.com/v1")
+        monkeypatch.setitem(config._cfg, "model", "gpt-4o-mini")
+        monkeypatch.setitem(config._cfg, "max_diff_lines", 1000)
+        monkeypatch.setitem(config._cfg, "max_output_tokens", 512)
+        monkeypatch.setitem(config._cfg, "language", "en")
+        monkeypatch.setitem(config._cfg, "thinking", False)
+        monkeypatch.setitem(config._cfg, "extra_body", {})
+
+        with (
+            patch("prepare_commit_msg_hooks.util.config.load_config"),
+            patch(
+                "prepare_commit_msg_hooks.util.git_util.get_staged_diff",
+                return_value="diff --git a/app.py b/app.py\n--- a/app.py\n+++ b/app.py\n@@ -1 +1 @@\n-old\n+new",
+            ),
+            patch(
+                "prepare_commit_msg_hooks.util.git_util.get_staged_file_stats",
+                return_value="1\t1\tapp.py",
+            ),
+            patch("prepare_commit_msg_hooks.util.git_util.get_branch_name", return_value="main"),
+            patch("prepare_commit_msg_hooks.util.config.read_ignore_patterns", return_value=[]),
+            patch("urllib.request.urlopen", side_effect=AssertionError("must not call network")),
+        ):
+            rc = ai_commit_gen.main(["--dry-run"])
+
+        assert rc == 0
+        preview = json.loads(capsys.readouterr().out)
+        assert preview["endpoint"] == "https://api.openai.com/v1/chat/completions"
+        assert preview["branch"] == "main"
+        assert "app.py" in preview["file_summary"]
+        assert preview["payload"]["model"] == "gpt-4o-mini"
+
+    def test_version_flag(self, capsys):
+        with pytest.raises(SystemExit) as exc_info:
+            ai_commit_gen.main(["--version"])
+        assert exc_info.value.code == 0
+        assert config.__version__ in capsys.readouterr().out

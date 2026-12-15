@@ -7,23 +7,25 @@ Zero external dependencies - uses only Python standard library.
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import sys
+from dataclasses import dataclass
 
 from .util import api, config, diff_processor, git_util, gitignore
 
 
-def generate_commit_message() -> str | None:
-    config.load_config()
+@dataclass(frozen=True)
+class PreparedDiff:
+    """Filtered and abbreviated staged diff context ready for API submission."""
 
-    api_key = config.cfg_get("api_key")
-    if not api_key:
-        config._error(
-            "API key not configured. Set AI_COMMIT_API_KEY env var or add 'api_key' to .ai-commit.json"
-        )
-        config._error("Project config: .ai-commit.json | Global config: ~/.ai-commit.json")
-        return None
+    branch_name: str
+    file_summary: str
+    processed_diff: str
 
+
+def prepare_diff_context() -> PreparedDiff | None:
+    """Collect, filter, and abbreviate staged git changes."""
     raw_diff = git_util.get_staged_diff()
     if not raw_diff:
         config._debug("No staged changes found")
@@ -56,8 +58,38 @@ def generate_commit_message() -> str | None:
     if file_summary:
         config._debug(f"File summary:\n{file_summary}")
 
+    branch_name = git_util.get_branch_name()
+    return PreparedDiff(
+        branch_name=branch_name,
+        file_summary=file_summary,
+        processed_diff=processed_diff,
+    )
+
+
+def generate_commit_message(*, load_cfg: bool = True) -> str | None:
+    if load_cfg:
+        config.load_config()
+
+    api_key = str(config.cfg_get("api_key") or "")
+    api_base_url = str(config.cfg_get("api_base_url") or "")
+    if not api_key and not api.is_local_api_url(api_base_url):
+        config._error(
+            "API key not configured. Set AI_COMMIT_API_KEY env var or add 'api_key' to "
+            ".ai-commit.json (not required for local servers such as Ollama/vLLM)."
+        )
+        config._error("Project config: .ai-commit.json | Global config: ~/.ai-commit.json")
+        return None
+
+    prepared = prepare_diff_context()
+    if prepared is None:
+        return None
+
     try:
-        return api.call_ai_api(processed_diff, file_summary)
+        return api.call_ai_api(
+            prepared.processed_diff,
+            prepared.file_summary,
+            branch_name=prepared.branch_name,
+        )
     except Exception as exc:
         config._debug(f"AI API call failed: {exc}")
         return None
@@ -67,6 +99,17 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="ai-commit-gen",
         description="Generate AI-powered Conventional Commits messages for pre-commit prepare-commit-msg hook",
+    )
+    parser.add_argument("--version", action="version", version=f"%(prog)s {config.__version__}")
+    parser.add_argument(
+        "--stdout",
+        action="store_true",
+        help="Print the generated commit message to stdout without modifying COMMIT_EDITMSG",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Print the prepared API request JSON to stdout without calling the API or writing files",
     )
     parser.add_argument(
         "commit_msg_file",
@@ -90,6 +133,33 @@ def main(argv: list[str] | None = None) -> int:
 
     config.load_config()
 
+    if args.dry_run:
+        prepared = prepare_diff_context()
+        if prepared is None:
+            config._error("No staged changes to preview (or all changes ignored)")
+            return 1
+        endpoint, payload, _ = api.build_chat_payload(
+            prepared.processed_diff,
+            prepared.file_summary,
+            branch_name=prepared.branch_name,
+        )
+        preview = {
+            "endpoint": endpoint,
+            "branch": prepared.branch_name,
+            "file_summary": prepared.file_summary,
+            "payload": payload,
+        }
+        print(json.dumps(preview, indent=2, ensure_ascii=False))
+        return 0
+
+    if args.stdout:
+        ai_msg = generate_commit_message(load_cfg=False)
+        if not ai_msg:
+            config._error("AI generation failed or no staged changes")
+            return 1
+        print(ai_msg)
+        return 0
+
     commit_msg_file = args.commit_msg_file
     commit_source = args.commit_source
 
@@ -111,7 +181,7 @@ def main(argv: list[str] | None = None) -> int:
         config._debug(f"Skipping for {commit_source} commit")
         return 0
 
-    ai_msg = generate_commit_message()
+    ai_msg = generate_commit_message(load_cfg=False)
     if not ai_msg:
         config._log("AI generation failed or no changes, proceeding without AI message")
         return 0

@@ -58,6 +58,16 @@ def _unquote_git_path(raw: str) -> str:
 
 
 def _parse_diff_git_header(line: str) -> tuple[str, str] | None:
+    if line.startswith("diff --git a/"):
+        rest = line[len("diff --git ") :]
+        if not rest.startswith('"') and (len(rest) - 1) % 2 == 0:
+            half = (len(rest) - 1) // 2
+            if rest[half] == " ":
+                left = rest[:half]
+                right = rest[half + 1 :]
+                if left.startswith("a/") and right.startswith("b/") and left[2:] == right[2:]:
+                    path = left[2:]
+                    return path, path
     m = _DIFF_HEADER_RE.match(line)
     if not m:
         return None
@@ -70,7 +80,6 @@ def _parse_diff_git_header(line: str) -> tuple[str, str] | None:
 def _format_abbreviated_file(
     current_file: str,
     current_lines: list[str],
-    line_count: int,
     reason: str,
 ) -> str:
     added = sum(1 for item in current_lines if item.startswith("+") and not item.startswith("+++"))
@@ -124,7 +133,6 @@ def abbreviate_diff(
             block = _format_abbreviated_file(
                 filepath,
                 lines,
-                count,
                 f"total {count} lines exceed threshold {max_lines}",
             )
         else:
@@ -135,7 +143,6 @@ def abbreviate_diff(
             abbrev_block = _format_abbreviated_file(
                 filepath,
                 lines,
-                count,
                 f"total diff budget {max_total_chars} chars exceeded",
             )
             if total_chars + sep_len + len(abbrev_block) <= max_total_chars:

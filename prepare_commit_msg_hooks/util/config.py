@@ -12,11 +12,11 @@ from __future__ import annotations
 
 import json
 import os
-import subprocess
 import sys
 from typing import Any
 
 from .. import __version__ as __version__
+from . import git_util
 
 DEFAULTS: dict[str, Any] = {
     "api_key": "",
@@ -28,6 +28,7 @@ DEFAULTS: dict[str, Any] = {
     "language": "en",
     "ignore_file": ".opencommitignore",
     "thinking": False,
+    "extra_body": {},
 }
 
 DEFAULT_IGNORE_PATTERNS: list[str] = [
@@ -51,6 +52,7 @@ ENV_MAP = {
     "language": "AI_COMMIT_LANGUAGE",
     "ignore_file": "AI_COMMIT_IGNORE_FILE",
     "thinking": "AI_COMMIT_THINKING",
+    "extra_body": "AI_COMMIT_EXTRA_BODY",
 }
 
 LANG_INSTRUCTIONS = {
@@ -107,25 +109,29 @@ def _coerce_type(key: str, raw: Any) -> Any:
             return DEFAULTS[key]
     if key == "debug" or key == "thinking":
         return raw in ("true", "True", "1", True)
+    if key == "extra_body":
+        if isinstance(raw, dict):
+            return dict(raw)
+        if isinstance(raw, str):
+            stripped = raw.strip()
+            if not stripped:
+                return {}
+            try:
+                parsed = json.loads(stripped)
+            except json.JSONDecodeError:
+                return {}
+            return parsed if isinstance(parsed, dict) else {}
+        return {}
     return raw
 
 
 def _git_root() -> str:
-    try:
-        return subprocess.check_output(
-            ["git", "rev-parse", "--show-toplevel"],
-            stderr=subprocess.DEVNULL,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-        ).strip()
-    except (subprocess.CalledProcessError, FileNotFoundError):
-        return "."
+    return git_util.git_root()
 
 
 def load_config() -> None:
     global _cfg
-    _cfg = dict(DEFAULTS)
+    _cfg = {k: (dict(v) if isinstance(v, dict) else v) for k, v in DEFAULTS.items()}
 
     debug_env = os.environ.get(ENV_MAP["debug"])
     if debug_env is not None:
@@ -175,7 +181,7 @@ def read_ignore_patterns() -> list[str]:
         with open(ignore_path, encoding="utf-8") as f:
             for line in f:
                 line = line.rstrip("\r\n")
-                if not line.strip() or line.lstrip().startswith("#"):
+                if not line.strip() or line.startswith("#"):
                     continue
                 patterns.append(line)
 
