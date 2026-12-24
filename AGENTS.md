@@ -2,6 +2,8 @@
 
 Zero-dependency Python 3.9+ Git `prepare-commit-msg` hook and CLI (`ai-commit-gen`) for generating Conventional Commits messages via any OpenAI-compatible API.
 
+Before cross-repo integration or release work inside a nested checkout, inspect any parent `AGENTS.md` via `git rev-parse --show-superproject-working-tree` (or ancestor directories).
+
 ## Architecture & Module Map
 
 ```
